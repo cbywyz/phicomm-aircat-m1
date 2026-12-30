@@ -12,6 +12,7 @@
 - ✅ 设备固件**无需刷机、无需拆机**
 - ✅ 数据留在局域网内，约 3 秒一次实时上报
 - ✅ **2026-09-25 实测复活成功**（Home Assistant 容器版，Python 3.13/3.14）
+- ✅ **2026-12-30 补充「换网关 / 迁 HA 宿主」后 DNS 劫持丢失的完整排查与修复案例**（见[实战案例](#实战案例换网关后-m1-数据全-unknown2026-12-30)）
 
 ## 相关仓库（同一系列教程）
 
@@ -50,6 +51,7 @@
   - [第 2 步：DNS 劫持](#第-2-步dns-劫持)
   - [第 3 步：添加集成并验证](#第-3-步添加集成并验证)
 - [排错手册](#排错手册)
+- [实战案例：换网关后 M1 数据全 unknown（2026-12-30）](#实战案例换网关后-m1-数据全-unknown2026-12-30)
 - [踩坑记录（写给二开者）](#踩坑记录写给二开者)
 - [实体说明](#实体说明)
 - [协议细节](docs/PROTOCOL.md)
@@ -181,21 +183,21 @@ M1 官方 App 早已死亡，但它的 WiFi 配网机制不依赖 App 服务器�
 
 在你的路由器（或任意局域网 DNS 服务器）上，把 `aircat.phicomm.com` 解析到 **HA 主机的 IP**。
 
-**OpenWrt / iStoreOS（LuCI 或 SSH）：**
+**OpenWrt（LuCI 或 SSH）：**
 
 ```sh
 # SSH 方式（重启后仍生效）
-uci add_list dhcp.@dnsmasq[0].address='/aircat.phicomm.com/192.168.1.2'
+uci add_list dhcp.@dnsmasq[0].address='/aircat.phicomm.com/<HA_IP>'
 uci commit dhcp
 /etc/init.d/dnsmasq restart
 ```
 
-> 把 `192.168.1.2` 换成你的 HA 主机 IP。
+> 把 `<HA_IP>` 换成你的 HA 主机 IP。
 
 **通用 dnsmasq（如树莓派 adguard/pi-hole 场景）：** 在 `dnsmasq.conf` 加一行
 
 ```
-address=/aircat.phicomm.com/192.168.1.2
+address=/aircat.phicomm.com/<HA_IP>
 ```
 
 **AdGuard Home：** 「过滤器 → DNS 重写」添加 `aircat.phicomm.com → <HA_IP>`。
@@ -237,8 +239,97 @@ sensor.wu_kong_m1_jia_quan   甲醛
 | 端口监听但没数据 | 用 `tools/m1_sniff.py` 或 `tcpdump -X 'tcp port 9000'` 看设备有没有连进来；M1 拔电重插一次强制重连 |
 | HA 日志报 `Address already in use` | 9000 被占用：换掉占用进程，或改 `const.py` 里的 `PORT` 并配合端口转发 |
 | HA 重启后很久才有数据 | 正常。HA 启动时可能被其他集成阻塞，entry 加载会推迟 1~4 分钟，等实体出值再下结论 |
+| **换网关 / 迁 HA 宿主后四个实体全 `unknown`**，但 HA 9000 正常监听 | 新网关丢了 `aircat.phicomm.com` 的 DNS 静态解析，设备把数据发去了公网旧域名。见[实战案例](#实战案例换网关后-m1-数据全-unknown2026-12-30) |
 
 强制重连的土办法：**给 M1 断电重插**。设备开机后会立刻尝试连接 `aircat.phicomm.com:9000`。
+
+---
+
+## 实战案例：换网关后 M1 数据全 unknown（2026-12-30）
+
+> 真实故障复盘，全部地址以 `<HA_IP>` / `<M1_IP>` 占位。这是「集成本身没坏、但数据突然全断」的最典型场景。
+
+### 现象
+
+更换网络出口网关、并把 Home Assistant 迁到另一台 NAS 容器后：
+
+- M1 屏幕正常亮、WiFi 在线，路由器后台能看到设备（主机名通常是 `Phicomm-AirDetector`）；
+- HA 里四个传感器（温度 / 湿度 / PM2.5 / 甲醛）全变成 `unknown`，面板显示 `—`；
+- HA 侧 TCP 9000 端口正常 `LISTEN`，集成日志没有报错。
+
+### 根因
+
+本方案依赖 **「网关 DNS 劫持 + 设备主动连 9000」** 这条链路。`aircat.phicomm.com` 的静态解析是**网关 dnsmasq 的配置**，不在 HA 集成里，也不会随 HA 迁移自动带过去。
+
+```text
+故障态：M1 ──DNS 查询 aircat.phicomm.com──▶ 新网关（无静态解析）
+                                              └─▶ 公网/拦截地址 → 数据发不进本地 HA
+
+修复态：M1 ──DNS 查询 aircat.phicomm.com──▶ 新网关（address=/aircat.phicomm.com/<HA_IP>）
+                                              └─▶ <HA_IP>:9000 → HA 回 ACK → 四个实体实时出值
+```
+
+实测当时 `nslookup aircat.phicomm.com` 在新网关上返回的是公网保留地址，而 HA 主机 9000 端口早已监听，确认问题只在 DNS 一层。
+
+### 四步定位（先别动集成代码）
+
+```sh
+# 1) HA 主机：9000 是否在监听
+ss -tlnp | grep 9000
+
+# 2) 网关：域名解析到哪去了（关键一步）
+nslookup aircat.phicomm.com
+
+# 3) 网关：/etc/config/dhcp 的 dnsmasq 段有没有静态 address
+grep -n 'aircat.phicomm.com' /etc/config/dhcp
+
+# 4) HA 主机：有没有来自 M1 的 ESTAB 连接
+ss -tnp | grep 9000
+```
+
+判据：第 1 步正常、第 2 步不是 `<HA_IP>`、第 3 步无命中 → **确定是迁移时漏配 DNS 劫持**，无需重装集成、无需改 `const.py` 端口。
+
+### 修复
+
+在**新网关**的 `/etc/config/dhcp` 的 `config dnsmasq` 段补回静态解析（先备份）：
+
+```sh
+cp /etc/config/dhcp /etc/config/dhcp.bak-$(date +%Y%m%d-aircat)
+
+# OpenWrt UCI 方式（把 <HA_IP> 换成实际 HA 主机 IP）
+uci add_list dhcp.@dnsmasq[0].address='/aircat.phicomm.com/<HA_IP>'
+uci commit dhcp
+/etc/init.d/dnsmasq restart
+
+nslookup aircat.phicomm.com    # 期望返回 <HA_IP>
+```
+
+也可直接在该文件 `config dnsmasq` 段添加一行：
+
+```sh
+list address '/aircat.phicomm.com/<HA_IP>'
+```
+
+### 设备侧：必须断电重插一次
+
+M1 会缓存旧 DNS 结果并进入连接退避，改完网关解析后**不一定立刻重连**。给 M1 **拔插一次电源**，设备开机即重新查询 `aircat.phicomm.com` 并发起 TCP 9000 连接。
+
+### 验收
+
+```sh
+# HA 主机应看到来自 <M1_IP> 的两条 ESTAB 到 <HA_IP>:9000
+ss -tnp | grep 9000
+```
+
+四个传感器恢复实时数值（本次实测示例：温度 `19.48 °C`、湿度 `74.44 %`、PM2.5 `45.0 µg/m³`、甲醛 `10.0 µg/m³`），面板上的 `—` 同步消失。
+
+### 迁移清单与红线
+
+- **换网关 / 换 HA 主机时，把 `aircat.phicomm.com → <HA_IP>` 和 M1 的 DHCP 静态绑定一起迁过去**，这两项都在网关侧，不在集成里。
+- 若 HA 用 Docker `bridge` 网络，别忘了 `-p 9000:9000`；`host` 网络无需映射。
+- 排查时**不要**去动旧网关的 nftables REDIRECT、不要起 TLS 探针、不要向 dnsmasq 发 `SIGUSR1` 试探——只在新网关改 dnsmasq 静态地址即可，避免把正在服役的网络出口一起搞坏。
+
+---
 
 ## 踩坑记录（写给二开者）
 
